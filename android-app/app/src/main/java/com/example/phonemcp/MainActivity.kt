@@ -1,17 +1,47 @@
 package com.example.phonemcp
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
+import android.widget.Switch
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 
 class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences("phone_mcp_prefs", Context.MODE_PRIVATE) }
+
+    private fun serviceEnabled(): Boolean {
+        if (PhoneControlService.instance != null) return true
+        val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+        return enabled.split(':').any { it.equals("$packageName/${PhoneControlService::class.java.name}", true) }
+    }
+
+    /**
+     * Auto-enables the accessibility service when WRITE_SECURE_SETTINGS was granted over ADB
+     * (`adb shell pm grant com.example.phonemcp android.permission.WRITE_SECURE_SETTINGS`).
+     * Returns false when Android refuses (the normal case without ADB), so the caller opens the settings screen.
+     */
+    private fun autoEnableAccessibility(): Boolean {
+        val mine = "$packageName/${PhoneControlService::class.java.name}"
+        val current = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+        if (current.split(':').any { it.equals(mine, true) }) return true
+        return try {
+            val updated = if (current.isBlank()) mine else "$current:$mine"
+            Settings.Secure.putString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, updated)
+            Settings.Secure.putString(contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, "1")
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -22,23 +52,37 @@ class MainActivity : AppCompatActivity() {
         val connectButton = findViewById<Button>(R.id.connectButton)
         val disconnectButton = findViewById<Button>(R.id.disconnectButton)
         val accessibilityButton = findViewById<Button>(R.id.accessibilityButton)
-        val statusText = findViewById<TextView>(R.id.statusText)
+        val bubbleSwitch = findViewById<Switch>(R.id.bubbleSwitch)
+        val stopOnLockSwitch = findViewById<Switch>(R.id.stopOnLockSwitch)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+        }
 
         serverUrlInput.setText(prefs.getString("server_url", ""))
         tokenInput.setText(prefs.getString("device_token", ""))
+        bubbleSwitch.isChecked = prefs.getBoolean("show_bubble", true)
+        stopOnLockSwitch.isChecked = prefs.getBoolean("stop_on_lock", true)
+
+        bubbleSwitch.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("show_bubble", checked).apply()
+            PhoneControlService.instance?.refreshBubble()
+        }
+        stopOnLockSwitch.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("stop_on_lock", checked).apply()
+            if (!checked) ApprovalGate.cancelAll()
+        }
 
         RelayClient.onStatusChange = { status ->
-            runOnUiThread {
-                val serviceState = if (PhoneControlService.instance != null) "ON" else "OFF"
-                statusText.text = "Status: $status\nAccessibility Service: $serviceState"
-            }
+            runOnUiThread { renderStatus(status) }
         }
 
         connectButton.setOnClickListener {
             val url = serverUrlInput.text.toString().trim()
             val token = tokenInput.text.toString().trim()
             if (url.isEmpty()) {
-                statusText.text = "Status: Please enter a wss:// server URL"
+                findViewById<TextView>(R.id.statusText).text = "Status: Please enter a wss:// server URL"
                 return@setOnClickListener
             }
             prefs.edit()
@@ -54,14 +98,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         accessibilityButton.setOnClickListener {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            if (!autoEnableAccessibility()) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } else {
+                renderStatus(RelayClient.currentStatus)
+            }
         }
+    }
+
+    private fun renderStatus(status: String) {
+        val statusText = findViewById<TextView>(R.id.statusText)
+        val serviceOn = serviceEnabled()
+        val dots = if (PhoneControlService.instance?.busy == true) " (working...)" else ""
+        val trusted = if (ActionGuard.isTrusted) "\nAllow all: on for this task" else ""
+        var text = "Status: $status$dots\nAccessibility Service: ${if (serviceOn) "ON" else "OFF"}$trusted"
+        if (!serviceOn) {
+            val canAuto = try {
+                checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED
+            } catch (_: Exception) {
+                false
+            }
+            text += if (canAuto) "\nTap the button to switch the service on automatically."
+            else "\nTo auto-enable, run once over USB:\n adb shell pm grant $packageName android.permission.WRITE_SECURE_SETTINGS"
+        }
+        statusText.text = text
     }
 
     override fun onResume() {
         super.onResume()
-        val statusText = findViewById<TextView>(R.id.statusText)
-        val serviceState = if (PhoneControlService.instance != null) "ON" else "OFF"
-        statusText.text = "Status: ${RelayClient.currentStatus}\nAccessibility Service: $serviceState"
+        renderStatus(RelayClient.currentStatus)
+        PhoneControlService.instance?.refreshBubble()
     }
 }

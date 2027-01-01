@@ -2,10 +2,16 @@ package com.example.phonemcp
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
@@ -18,6 +24,8 @@ class PhoneControlService : AccessibilityService() {
         var instance: PhoneControlService? = null
             private set
 
+        const val PREFS = "phone_mcp_prefs"
+
         // Add any banking, UPI, password manager, or sensitive apps you want to block
         private val BLOCKED_PACKAGES = setOf(
             "com.google.android.apps.nbu.paisa.user",
@@ -26,15 +34,57 @@ class PhoneControlService : AccessibilityService() {
             "com.bitwarden.android",
             "com.onepassword.android"
         )
+
+        private val UNGUARDED_ACTIONS = setOf(
+            "global_action", "open_app", "get_phone_status", "get_foreground_app",
+            "get_recent_commands", "clear_guard"
+        )
     }
+
+    @Volatile
+    var locked = false
+        private set
+
+    /** How many remote commands are being executed/awaiting approval right now (drives the three-dot working indicator). */
+    @Volatile
+    var activeCommands = 0
+        private set
+
+    val busy: Boolean get() = activeCommands > 0
+
+    private var bubble: CommandBubble? = null
+    private var screenReceiver: BroadcastReceiver? = null
+
+    private fun prefs() = getSharedPreferences(PREFS, MODE_PRIVATE)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        ApprovalGate.initChannel(this)
+        updateLocked()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                updateLocked()
+                if (locked && prefs().getBoolean("stop_on_lock", true)) {
+                    // Ported from MuseDive/Nix: locking the phone forgets Allow-all and cancels a waiting question.
+                    ActionGuard.reset()
+                    ApprovalGate.cancelAll()
+                }
+                refreshBubble()
+            }
+        }
+        screenReceiver = receiver
+        registerReceiver(receiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        })
+        refreshBubble()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // Commands are executed on demand via RelayClient
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) updateLocked()
     }
 
     override fun onInterrupt() {
@@ -42,23 +92,128 @@ class PhoneControlService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        screenReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenReceiver = null
+        bubble?.stop()
+        bubble = null
+        ApprovalGate.cancelAll()
+        ActionGuard.reset()
         if (instance === this) instance = null
         super.onDestroy()
     }
 
+    private fun updateLocked() {
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        locked = !pm.isInteractive || km.isKeyguardLocked
+    }
+
+    /** Shows, hides or redraws the floating status bubble according to the app setting. */
+    fun refreshBubble() {
+        if (prefs().getBoolean("show_bubble", true)) {
+            val current = bubble
+            if (current == null) {
+                val created = CommandBubble(this)
+                bubble = created
+                created.start()
+            } else {
+                current.refresh()
+            }
+        } else {
+            bubble?.stop()
+            bubble = null
+        }
+    }
+
+    private fun phoneStatus(): JSONObject = JSONObject()
+        .put("locked", locked)
+        .put("trusted", ActionGuard.isTrusted)
+        .put("pendingApproval", ApprovalGate.pendingReason ?: JSONObject.NULL)
+        .put("linkStatus", RelayClient.currentStatus)
+
+    /**
+     * Entry point for a remote command. Runs on the main thread. May hold the command for the owner's Allow
+     * (up to 45 s) when ActionGuard flags it; the caller answers asynchronously through [respond].
+     */
+    fun handleRemote(action: String, params: JSONObject, respond: (JSONObject) -> Unit) {
+        val fail = { message: String ->
+            respond(JSONObject().put("ok", false).put("error", message))
+        }
+        if (action == "get_phone_status") {
+            respond(JSONObject().put("ok", true).put("result", phoneStatus()))
+            return
+        }
+        if (locked && prefs().getBoolean("stop_on_lock", true)) {
+            fail("Phone is locked. Unlock the screen and try again.")
+            return
+        }
+        val currentPkg = rootInActiveWindow?.packageName?.toString()
+        if (action !in UNGUARDED_ACTIONS && currentPkg in BLOCKED_PACKAGES) {
+            fail("Blocked on sensitive app: $currentPkg")
+            return
+        }
+
+        val reason = ActionGuard.reasonFor(action, params)
+        if (reason != null && !ActionGuard.isTrusted) {
+            ApprovalGate.ask(this, reason) { allowed ->
+                if (allowed) runCommand(action, params, respond, fail)
+                else fail("Not approved by the owner: $reason")
+            }
+        } else {
+            runCommand(action, params, respond, fail)
+        }
+    }
+
+    private fun runCommand(
+        action: String,
+        params: JSONObject,
+        respond: (JSONObject) -> Unit,
+        fail: (String) -> Unit,
+    ) {
+        val started = SystemClock.uptimeMillis()
+        activeCommands += 1
+        bubble?.refresh()
+        try {
+            if (action == "clear_guard") {
+                ActionGuard.reset()
+                ApprovalGate.cancelAll()
+                CommandTrace.record(action, true, null, SystemClock.uptimeMillis() - started)
+                bubble?.refresh()
+                respond(JSONObject().put("ok", true).put("result", JSONObject().put("cleared", true)))
+                return
+            }
+            val result = executeCommand(action, params)
+            CommandTrace.record(action, true, null, SystemClock.uptimeMillis() - started)
+            bubble?.refresh()
+            respond(JSONObject().put("ok", true).put("result", result))
+        } catch (e: Exception) {
+            CommandTrace.record(action, false, e.message, SystemClock.uptimeMillis() - started)
+            fail(e.message ?: "Action failed")
+        } finally {
+            activeCommands = (activeCommands - 1).coerceAtLeast(0)
+            bubble?.refresh()
+        }
+    }
+
     fun executeCommand(action: String, params: JSONObject): JSONObject {
         val currentPkg = rootInActiveWindow?.packageName?.toString()
-        if (action != "global_action" && action != "open_app" && currentPkg in BLOCKED_PACKAGES) {
+        if (action !in UNGUARDED_ACTIONS && currentPkg in BLOCKED_PACKAGES) {
             throw SecurityException("Blocked on sensitive app: $currentPkg")
         }
 
         return when (action) {
+            "get_phone_status" -> phoneStatus()
             "get_screen_elements" -> getScreenElements(params.optInt("maxNodes", 80))
             "tap_element" -> tapElement(params)
             "swipe" -> performSwipe(params)
             "type_text" -> typeText(params.getString("text"))
             "global_action" -> performGlobal(params.getString("action"))
             "open_app" -> openApp(params.getString("packageName"))
+            "get_foreground_app" -> JSONObject().put("packageName", currentPkg ?: JSONObject.NULL)
+            "get_recent_commands" -> JSONObject()
+                .put("entries", CommandTrace.asJson())
+                .put("stats", CommandTrace.stats())
+            "clear_guard" -> JSONObject().put("cleared", true)
             else -> throw IllegalArgumentException("Unsupported action: $action")
         }
     }
@@ -143,7 +298,7 @@ class PhoneControlService : AccessibilityService() {
 
     private fun dispatchTap(x: Float, y: Float) {
         val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 60)
+        val stroke = GestureDescription.StrokeDescription(path, 0, 80L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         dispatchGesture(gesture, null, null)
     }

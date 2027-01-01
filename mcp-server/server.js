@@ -4,10 +4,15 @@ const express = require("express");
 const { WebSocketServer } = require("ws");
 const { v4: uuidv4 } = require("uuid");
 
+const VERSION = "0.2.0";
 const PORT = Number(process.env.PORT || 3000);
 const PHONE_DEVICE_TOKEN = process.env.PHONE_DEVICE_TOKEN || "";
 const MCP_API_KEY = process.env.MCP_API_KEY || "";
 const COMMAND_TIMEOUT_MS = Number(process.env.COMMAND_TIMEOUT_MS || 15000);
+// Guarded actions (risky taps / typing) may wait on the phone for the owner's Allow up to 45s.
+const APPROVAL_WAIT_MS = 45_000;
+const GUARDED_TIMEOUT_MS = Math.max(COMMAND_TIMEOUT_MS, APPROVAL_WAIT_MS + COMMAND_TIMEOUT_MS);
+const STARTED_AT = Date.now();
 
 if (!PHONE_DEVICE_TOKEN) {
   console.warn("[WARN] PHONE_DEVICE_TOKEN is empty. Set it in .env before exposing this server.");
@@ -16,16 +21,30 @@ if (!PHONE_DEVICE_TOKEN) {
 const app = express();
 app.use(express.json({ limit: "2mb" }));
 
+// Minimal request log: method, path (never the query string, headers or body), status, duration.
+app.use((req, res, next) => {
+  const started = Date.now();
+  res.on("finish", () => {
+    console.log(`[HTTP] ${req.method} ${req.path} ${res.statusCode} ${Date.now() - started}ms`);
+  });
+  next();
+});
+
 // Active WebSocket connection to the single Android device
 let phoneSocket = null;
 let phoneMeta = { connectedAt: null, lastSeenAt: null, deviceName: null };
+let lastError = null;
 
 // Pending command promises keyed by command id
 const pending = new Map();
 
-function sendCommandToPhone(action, params = {}) {
+function phoneConnected() {
+  return Boolean(phoneSocket && phoneSocket.readyState === 1);
+}
+
+function sendCommandToPhone(action, params = {}, timeoutMs = COMMAND_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    if (!phoneSocket || phoneSocket.readyState !== 1) {
+    if (!phoneConnected()) {
       return reject(new Error("Phone is not connected to the relay server."));
     }
 
@@ -33,18 +52,22 @@ function sendCommandToPhone(action, params = {}) {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error(`Timed out waiting for phone response (${action}).`));
-    }, COMMAND_TIMEOUT_MS);
+    }, timeoutMs);
 
     pending.set(id, { resolve, reject, timer });
     phoneSocket.send(JSON.stringify({ id, action, params }));
   });
 }
 
+function timeoutFor(action) {
+  return action === "tap_element" || action === "type_text" ? GUARDED_TIMEOUT_MS : COMMAND_TIMEOUT_MS;
+}
+
 // --- MCP Tool Definitions ---
 const MCP_TOOLS = [
   {
     name: "get_phone_status",
-    description: "Check whether the Android companion app is connected and ready.",
+    description: "Check whether the Android companion app is connected and ready, including whether the screen is locked or a guarded action is waiting for approval.",
     inputSchema: { type: "object", properties: {} }
   },
   {
@@ -53,17 +76,13 @@ const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        maxNodes: {
-          type: "integer",
-          description: "Maximum number of UI nodes to return (default 80).",
-          default: 80
-        }
+        maxNodes: { type: "integer", description: "Maximum number of UI nodes to return (default 80).", default: 80 }
       }
     }
   },
   {
     name: "tap_element",
-    description: "Tap either a UI element matching text/content description, or exact screen coordinates (x, y).",
+    description: "Tap either a UI element matching text/content description, or exact screen coordinates (x, y). Taps on risky words (pay, buy, delete...) wait for the owner's Allow on the phone.",
     inputSchema: {
       type: "object",
       properties: {
@@ -90,7 +109,7 @@ const MCP_TOOLS = [
   },
   {
     name: "type_text",
-    description: "Type text into the currently focused editable field on the phone.",
+    description: "Type text into the currently focused editable field on the phone. Text containing risky words waits for the owner's Allow on the phone.",
     inputSchema: {
       type: "object",
       properties: {
@@ -105,56 +124,178 @@ const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["back", "home", "recents", "notifications"]
-        }
+        action: { type: "string", enum: ["back", "home", "recents", "notifications"] }
       },
       required: ["action"]
     }
   },
   {
     name: "open_app",
-    description: "Launch an installed Android app by its package name (e.g., com.android.settings).",
+    description: "Launch an installed Android app by its package name (e.g., com.android.settings). Blocked apps are refused.",
+    inputSchema: {
+      type: "object",
+      properties: { packageName: { type: "string" } },
+      required: ["packageName"]
+    }
+  },
+  {
+    name: "get_foreground_app",
+    description: "Return the package name of the app currently in the foreground on the phone.",
+    inputSchema: { type: "object", properties: {} }
+  },
+  {
+    name: "wait_for_text",
+    description: "Wait until text appears on the phone screen (e.g., after opening an app or tapping). Polls the screen every 500 ms up to timeoutMs.",
     inputSchema: {
       type: "object",
       properties: {
-        packageName: { type: "string" }
+        text: { type: "string", description: "Text to wait for (case-insensitive substring)." },
+        timeoutMs: { type: "integer", description: "Maximum wait in ms (default 10000, max 60000).", default: 10000 }
       },
-      required: ["packageName"]
+      required: ["text"]
     }
+  },
+  {
+    name: "run_sequence",
+    description: "Run several tools in order on the phone, stopping at the first error. Useful for multi-step tasks like open_app, wait_for_text, tap_element, type_text.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        steps: {
+          type: "array",
+          maxItems: 15,
+          items: {
+            type: "object",
+            properties: {
+              tool: { type: "string", description: "Tool name, e.g. tap_element" },
+              arguments: { type: "object", description: "Arguments for that tool" }
+            },
+            required: ["tool"]
+          }
+        }
+      },
+      required: ["steps"]
+    }
+  },
+  {
+    name: "get_recent_commands",
+    description: "List recent command history recorded on the phone (action, ok, error, durationMs, at).",
+    inputSchema: { type: "object", properties: {} }
+  },
+  {
+    name: "clear_guard",
+    description: "On the phone (owner side), forget any 'allow all this task' trust and cancel a pending guarded approval. Can be called from the app bubble Stop button too.",
+    inputSchema: { type: "object", properties: {} }
   }
 ];
 
 async function executeTool(name, args = {}) {
   switch (name) {
-    case "get_phone_status":
-      return {
-        connected: Boolean(phoneSocket && phoneSocket.readyState === 1),
-        ...phoneMeta
+    case "get_phone_status": {
+      const base = {
+        connected: phoneConnected(),
+        version: VERSION,
+        ...phoneMeta,
+        lastError
       };
+      if (phoneConnected()) {
+        try {
+          const extra = await sendCommandToPhone("get_phone_status", {});
+          return { ...base, ...extra };
+        } catch (err) {
+          return { ...base, lastError: err.message };
+        }
+      }
+      return base;
+    }
     case "get_screen_elements":
       return await sendCommandToPhone("get_screen_elements", { maxNodes: args.maxNodes || 80 });
     case "tap_element":
-      return await sendCommandToPhone("tap_element", args);
+      return await sendCommandToPhone("tap_element", args, timeoutFor("tap_element"));
     case "swipe":
       return await sendCommandToPhone("swipe", args);
     case "type_text":
-      return await sendCommandToPhone("type_text", args);
+      return await sendCommandToPhone("type_text", args, timeoutFor("type_text"));
     case "global_action":
       return await sendCommandToPhone("global_action", args);
     case "open_app":
       return await sendCommandToPhone("open_app", args);
+    case "get_foreground_app":
+      return await sendCommandToPhone("get_foreground_app", {});
+    case "get_recent_commands":
+      return await sendCommandToPhone("get_recent_commands", {});
+    case "clear_guard":
+      return await sendCommandToPhone("clear_guard", {});
+    case "wait_for_text": {
+      const needle = String(args.text || "").trim();
+      if (!needle) throw new Error("wait_for_text needs a non-empty text.");
+      const timeout = Math.min(Math.max(Number(args.timeoutMs || 10000), 500), 60000);
+      const started = Date.now();
+      let lastPackage = null;
+      while (Date.now() - started < timeout) {
+        const screen = await sendCommandToPhone("get_screen_elements", { maxNodes: 120 });
+        lastPackage = screen.packageName || lastPackage;
+        const found = (screen.elements || []).some((el) =>
+          (el.text || "").toLowerCase().includes(needle.toLowerCase()) ||
+          (el.contentDescription || "").toLowerCase().includes(needle.toLowerCase())
+        );
+        if (found) return { found: true, text: needle, waitedMs: Date.now() - started, packageName: lastPackage };
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      return { found: false, text: needle, waitedMs: Date.now() - started, packageName: lastPackage };
+    }
+    case "run_sequence": {
+      const steps = Array.isArray(args.steps) ? args.steps.slice(0, 15) : [];
+      if (steps.length === 0) throw new Error("run_sequence needs a non-empty steps array.");
+      const results = [];
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i] || {};
+        if (!step.tool || typeof step.tool !== "string") {
+          results.push({ step: i, tool: null, ok: false, error: "Missing tool name" });
+          break;
+        }
+        if (step.tool === "run_sequence") {
+          results.push({ step: i, tool: step.tool, ok: false, error: "Nested run_sequence is not allowed" });
+          break;
+        }
+        try {
+          const out = await executeTool(step.tool, step.arguments || {});
+          if (out && out.found === false && step.tool === "wait_for_text") {
+            results.push({ step: i, tool: step.tool, ok: false, error: `Text not found: ${out.text}`, result: out });
+            break;
+          }
+          results.push({ step: i, tool: step.tool, ok: true, result: out });
+        } catch (err) {
+          results.push({ step: i, tool: step.tool, ok: false, error: err.message });
+          break;
+        }
+      }
+      const ok = results.every((r) => r.ok);
+      return { ok, completed: results.filter((r) => r.ok).length, total: steps.length, results };
+    }
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
 }
 
-// --- Health Check ---
+// --- Landing + Health Check ---
+app.get("/", (_req, res) => {
+  res.json({
+    service: "phone-mcp-bridge",
+    version: VERSION,
+    mcpEndpoint: "/mcp",
+    health: "/health"
+  });
+});
+
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
-    phoneConnected: Boolean(phoneSocket && phoneSocket.readyState === 1),
+    service: "phone-mcp-bridge",
+    version: VERSION,
+    uptimeSeconds: Math.round((Date.now() - STARTED_AT) / 1000),
+    phoneConnected: phoneConnected(),
+    deviceName: phoneMeta.deviceName,
     lastSeenAt: phoneMeta.lastSeenAt
   });
 });
@@ -189,7 +330,7 @@ app.post("/mcp", async (req, res) => {
         result: {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "phone-mcp-bridge", version: "0.1.0" }
+          serverInfo: { name: "phone-mcp-bridge", version: VERSION }
         }
       });
     }
@@ -209,6 +350,7 @@ app.post("/mcp", async (req, res) => {
     if (method === "tools/call") {
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
+      console.log(`[MCP] tools/call ${toolName}`);
       const output = await executeTool(toolName, toolArgs);
       return res.json({
         jsonrpc: "2.0",
@@ -250,6 +392,7 @@ server.on("upgrade", (req, socket, head) => {
 
   const token = url.searchParams.get("token") || "";
   if (PHONE_DEVICE_TOKEN && token !== PHONE_DEVICE_TOKEN) {
+    console.warn("[WS] Rejected phone connection: bad token");
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.destroy();
     return;
@@ -277,7 +420,7 @@ wss.on("connection", (ws, _req, url) => {
     phoneMeta.lastSeenAt = new Date().toISOString();
     try {
       const msg = JSON.parse(raw.toString());
-      if (msg.type === "heartbeat") return;
+      if (msg.type === "heartbeat" || msg.type === "event") return;
 
       const entry = pending.get(msg.id);
       if (!entry) return;
@@ -287,6 +430,7 @@ wss.on("connection", (ws, _req, url) => {
       if (msg.ok) {
         entry.resolve(msg.result);
       } else {
+        lastError = msg.error || "Phone reported an error.";
         entry.reject(new Error(msg.error || "Phone reported an error."));
       }
     } catch (e) {
@@ -308,7 +452,7 @@ wss.on("connection", (ws, _req, url) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[MCP] Phone MCP Bridge listening on http://localhost:${PORT}`);
+  console.log(`[MCP] Phone MCP Bridge v${VERSION} listening on http://localhost:${PORT}`);
   console.log(`[MCP] Endpoint: http://localhost:${PORT}/mcp`);
   console.log(`[WS]  Phone relay: ws://localhost:${PORT}/ws/phone?token=<PHONE_DEVICE_TOKEN>`);
 });

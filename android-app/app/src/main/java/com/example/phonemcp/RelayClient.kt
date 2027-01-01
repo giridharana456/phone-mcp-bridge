@@ -28,9 +28,22 @@ object RelayClient {
 
     var onStatusChange: ((String) -> Unit)? = null
 
+    private var pingRunnable: Runnable? = null
+
+    /** Losing the link forgets Allow-all and cancels a waiting question (ported from MuseDive). */
+    private fun onLinkDown() {
+        pingRunnable = null
+        mainHandler.post {
+            ActionGuard.reset()
+            ApprovalGate.cancelAll()
+            PhoneControlService.instance?.refreshBubble()
+        }
+    }
+
     private fun updateStatus(status: String) {
         currentStatus = status
         onStatusChange?.invoke(status)
+        mainHandler.post { PhoneControlService.instance?.refreshBubble() }
     }
 
     fun connect(baseWsUrl: String, token: String) {
@@ -43,6 +56,7 @@ object RelayClient {
 
     fun disconnect() {
         shouldReconnect = false
+        onLinkDown()
         webSocket?.close(1000, "User disconnected")
         webSocket = null
         updateStatus("Disconnected")
@@ -60,6 +74,13 @@ object RelayClient {
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 updateStatus("Connected")
+                pingRunnable = object : Runnable {
+                    override fun run() {
+                        if (this !== pingRunnable) return
+                        runCatching { webSocket.send(JSONObject().put("type", "heartbeat").toString()) }
+                        mainHandler.postDelayed(this, 20_000L)
+                    }
+                }.also { mainHandler.postDelayed(it, 20_000L) }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -67,11 +88,13 @@ object RelayClient {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                onLinkDown()
                 updateStatus("Error: ${t.message ?: "connection failed"}")
                 scheduleReconnect()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                onLinkDown()
                 updateStatus("Closed: $reason")
                 scheduleReconnect()
             }
@@ -107,19 +130,8 @@ object RelayClient {
         }
 
         mainHandler.post {
-            try {
-                val result = service.executeCommand(action, params)
-                val resp = JSONObject()
-                    .put("id", id)
-                    .put("ok", true)
-                    .put("result", result)
-                ws.send(resp.toString())
-            } catch (e: Exception) {
-                val err = JSONObject()
-                    .put("id", id)
-                    .put("ok", false)
-                    .put("error", e.message ?: "Action failed")
-                ws.send(err.toString())
+            service.handleRemote(action, params) { resp ->
+                mainHandler.post { runCatching { ws.send(resp.put("id", id).toString()) } }
             }
         }
     }

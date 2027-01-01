@@ -1,87 +1,69 @@
-# Phone MCP Bridge (Starter Kit)
+# Phone MCP Bridge
 
-A minimal starter project that lets Gemini interact with your Android phone through a **remote HTTPS MCP (Model Context Protocol) server** connected to a companion Android app using `AccessibilityService`.
+A self-hosted bridge that lets Gemini (via Custom Connectors / remote MCP) and Rakazo read your Android phone's screen and execute commands you ask for — tapping, swiping, typing, navigating and opening apps — over one authenticated `/mcp` endpoint.
 
 ```
-Gemini Chat  ──HTTPS (MCP JSON-RPC)──▶  mcp-server (Node.js)  ◀──WSS (WebSocket)──  android-app (Kotlin)
-                                          │                                              │
-                                          └─ Exposes tools: get_screen_elements,         └─ AccessibilityService
-                                             tap_element, swipe, type_text,                 executes gestures &
-                                             global_action, open_app                        reads UI hierarchy
+Gemini / Rakazo ──HTTPS (MCP JSON-RPC)──▶ mcp-server (Node.js) ◀──WSS (WebSocket)── android-app (Kotlin)
+                                              │                                          │
+                                              └─ Tools: get_phone_status,               └─ AccessibilityService
+                                                 get_screen_elements, tap_element,          reads the UI hierarchy,
+                                                 swipe, type_text, global_action,           performs gestures, guards
+                                                 open_app, get_foreground_app,              risky taps and typing
+                                                 wait_for_text, run_sequence,
+                                                 get_recent_commands, clear_guard
 ```
+
+Gemini Live screen sharing is separate: it is for visual voice guidance, not remote tap execution. Every remote tap/type goes through this bridge.
 
 ## Contents
+- `mcp-server/` — Express + WebSocket relay with the streamable-HTTP MCP endpoint at `/mcp`, a phone relay at `/ws/phone`, `/health`, request logging (never logs tokens or bodies) and a local smoke test (`npm test`).
+- `android-app/` — Kotlin app (Gradle 8.9 wrapper included, AGP 8.7.2, Kotlin 2.0.21, compileSdk 35, minSdk 26).
 
-- `mcp-server/` — Node.js Express + WebSocket server that exposes an MCP endpoint at `/mcp` and relays commands to your phone over `/ws/phone`.
-- `android-app/` — Kotlin Android Studio starter app with `AccessibilityService`, OkHttp WebSocket client, and a simple configuration screen.
+## Safety features (ported from MuseDive AI and Nix AI)
 
----
+| Feature | What it does |
+| --- | --- |
+| **Blocked apps** | `BLOCKED_PACKAGES` in `PhoneControlService.kt` refuses screen reads, taps, typing and app launches while a banking / UPI / password-manager app is in the foreground (add your own packages there). |
+| **Action guard + Allow/Deny** | `ActionGuard` flags risky taps and typing (pay, buy, checkout, delete, transfer, subscribe … in EN/JA/ZH/HI). The phone asks first with a notification (Allow / Allow all task / Deny) and the floating bubble, and waits up to 45 s; no answer counts as Deny. |
+| **Allow all this task** | The owner can trust guarded actions until the task ends. Stop, lock, disconnect, a new task or `clear_guard` forgets it. |
+| **Stop when the screen locks** | Locking the phone cancels a waiting question, forgets Allow-all and refuses commands until unlocked. |
+| **Floating status bubble** | An accessibility overlay showing the bridge status with a three-dot working indicator and the last three commands (action, ✓/✕, ms, time — never screen text). Tap for Allow / Allow all / Deny or Stop / Open app; drag anywhere, snaps to the nearer edge; auto-collapses after 8 s. Toggle in the app. |
+| **Command stats** | `get_recent_commands` returns the last 20 commands and stats (count, ok, failed, average ms, most-used action). |
+| **Auto-enable Accessibility** | With `WRITE_SECURE_SETTINGS` granted over ADB, the "Enable Accessibility Service" button turns the service on itself; otherwise it opens the system settings screen. |
 
-## 1. Run the MCP Server
+## 1. Run the MCP server
 
 ```bash
 cd mcp-server
 npm install
-cp .env.example .env
-```
-
-Edit `.env` and set strong random values for:
-- `PHONE_DEVICE_TOKEN` — secret token used by your Android app to authenticate to `/ws/phone`.
-- `MCP_API_KEY` (optional) — if you configure bearer auth / OAuth in front of `/mcp`.
-
-Start the server:
-
-```bash
+cp .env.example .env          # set PHONE_DEVICE_TOKEN (and optionally MCP_API_KEY)
+npm test                      # local smoke test with a fake phone
 npm start
-```
-
-Check health:
-
-```bash
 curl http://localhost:3000/health
 ```
 
-### Expose Over HTTPS
-Gemini requires a public `https://` URL for custom connectors. You can use:
-- A cloud host (Render, Railway, Fly.io, Cloud Run, etc.), or
-- A temporary tunnel for testing (e.g., Cloudflare Tunnel or ngrok): `ngrok http 3000`
+Deploy with `mcp-server/Dockerfile` (Render, Railway, Fly.io, Cloud Run …) and set `PHONE_DEVICE_TOKEN` (and optionally `MCP_API_KEY` as a bearer token on `/mcp`) in the host's environment secrets. Never commit secrets.
 
----
+Before exposing it publicly, put OAuth 2.0 or a reverse-proxy auth layer in front of `/mcp`.
 
-## 2. Build & Run the Android App
+### Tools
+`get_phone_status`, `get_screen_elements`, `tap_element`, `swipe`, `type_text`, `global_action`, `open_app`, `get_foreground_app`, `wait_for_text`, `run_sequence` (up to 15 steps, stops at the first error), `get_recent_commands`, `clear_guard`.
 
-1. Open `android-app/` in **Android Studio**.
-2. Sync Gradle and run the app on your Android phone (Android 8.0 / API 26+).
-3. In the app:
-   - Enter your server WebSocket URL: `wss://<your-https-domain>/ws/phone`
-   - Enter the exact `PHONE_DEVICE_TOKEN` from your server `.env`
-   - Tap **Save & Connect**
-4. Tap **Open Accessibility Settings**, find **Phone MCP Bridge**, and enable it.
-   - Android 13+ note: If you sideloaded the APK and the toggle is grayed out, go to **App Info → ⋮ (top right) → Allow restricted settings**, then try again.
+## 2. Android app
 
----
+1. Build: `cd android-app && ./gradlew assembleDebug` (or download the `phone-mcp-bridge-debug-apk` artifact from the Actions tab).
+2. Install the APK, open **Phone MCP Bridge**, enter `wss://<your-domain>/ws/phone` and your `PHONE_DEVICE_TOKEN`, tap **Save & Connect**.
+3. Tap **Enable Accessibility Service**. If it opens system settings, turn on **Phone MCP Bridge** (Android 13+: sideloaded APK grayed out → App Info → ⋮ → Allow restricted settings).
+   To let the button enable it automatically, grant once over USB:
+   ```bash
+   adb shell pm grant com.example.phonemcp android.permission.WRITE_SECURE_SETTINGS
+   ```
+4. Optional switches: **Floating status bubble** (on by default), **Stop when the screen locks** (on by default). Allow Android 13+ notification permission so approval prompts can appear.
 
-## 3. Connect to Gemini as a Custom App
+## 3. Connect Gemini and Rakazo
 
-1. Open https://gemini.google.com/customize/connectors
-2. Select **+ Custom** (Create custom app).
-   - If you don't see **+ Custom**, custom apps aren't available for your account or organization yet (requires an eligible signed-in 18+ account).
-3. Paste your public MCP URL: `https://<your-https-domain>/mcp`
-4. Under **Additional settings**, add OAuth Client ID and Client secret if you place an OAuth provider in front of the server.
-5. Click **Next**, review the exposed actions, and click **Connect**.
+- **Gemini**: Gemini Custom Connectors → + Custom → `https://<your-domain>/mcp` → Next → Connect.
+- **Rakazo**: add the same `https://<your-domain>/mcp` as a custom MCP server.
 
-Once connected, you can ask things like:
-- *"Check if my phone is connected."*
-- *"Read what's on my phone screen."*
-- *"Open Settings and tap Battery."*
-
-You can disconnect or delete the connector anytime from the **...** menu on the connectors page.
-
----
-
-## 4. Security Notes (Read Before Deploying!)
-
-- **You control this server:** Gemini warns during setup because custom connectors send data to an external service not reviewed by Google. Only connect servers you own and trust.
-- **Protect `/mcp`:** The starter server checks `MCP_API_KEY` if set (via `Authorization: Bearer <key>`). For production internet exposure, put proper OAuth 2.0 / reverse-proxy auth in front of `/mcp`.
-- **Keep `BLOCKED_PACKAGES` updated:** `PhoneControlService.kt` includes a sample blocklist (UPI/banking/password-manager placeholders). Add your own sensitive apps so remote commands cannot read or tap inside them.
-- **Never auto-approve sensitive actions:** Avoid delegating payments, password entry, account deletions, or OTP screens to remote automation.
+## Credits
+The safety layer and floating bubble are original Kotlin ported from the author's MuseDive AI and Nix AI apps (no third-party code bundled). Built from an initial starter zip.
