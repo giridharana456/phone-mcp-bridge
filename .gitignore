@@ -1,0 +1,22 @@
+# Node / MCP Server
+node_modules/
+.env
+.env.*
+!.env.example
+npm-debug.log*
+
+# Android / Gradle
+*.iml
+.gradle/
+local.properties
+.idea/
+.DS_Store
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.jks
+*.keystore

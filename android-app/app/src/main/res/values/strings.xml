@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Phone MCP Bridge</string>
+    <string name="accessibility_description">Lets your own remote MCP server read screen layout and perform taps/swipes when you instruct it.</string>
+</resources>
