@@ -20,3 +20,6 @@ captures/
 *.aab
 *.jks
 *.keystore
+
+# Kotlin/Gradle caches
+.kotlin/
