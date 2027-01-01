@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="museKeyColor" format="color" />
+    <attr name="museHairline" format="color" />
+    <attr name="museOk" format="color" />
+    <attr name="museStop" format="color" />
+    <attr name="museWarn" format="color" />
+</resources>

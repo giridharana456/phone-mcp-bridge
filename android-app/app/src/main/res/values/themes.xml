@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- MuseDive Paper (default) -->
+    <style name="Theme.PhoneMcp" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">@color/accent_orange</item>
+        <item name="colorOnPrimary">@android:color/white</item>
+        <item name="colorPrimaryContainer">@color/paper_surface</item>
+        <item name="colorOnPrimaryContainer">@color/paper_ink</item>
+        <item name="colorSecondary">@color/paper_ink</item>
+        <item name="colorSurface">@color/paper_surface</item>
+        <item name="colorOnSurface">@color/paper_ink</item>
+        <item name="colorControlNormal">@color/paper_ink2</item>
+        <item name="colorControlActivated">@color/accent_orange</item>
+        <item name="android:colorBackground">@color/paper_bg</item>
+        <item name="android:textColorPrimary">@color/paper_ink</item>
+        <item name="android:textColorSecondary">@color/paper_ink2</item>
+        <item name="android:textColorHint">#99535351</item>
+        <item name="android:statusBarColor">@color/paper_bg</item>
+        <item name="android:navigationBarColor">@color/paper_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="museKeyColor">@color/paper_key</item>
+        <item name="museHairline">@color/paper_hairline</item>
+        <item name="museOk">@color/ok_green</item>
+        <item name="museStop">@color/stop_red</item>
+        <item name="museWarn">@color/warn_amber</item>
+    </style>
+
+    <!-- MuseDive Violet -->
+    <style name="Theme.PhoneMcp.Violet" parent="Theme.PhoneMcp">
+        <item name="colorPrimary">@color/accent_violet</item>
+        <item name="colorPrimaryContainer">@color/violet_surface</item>
+        <item name="colorOnPrimaryContainer">@color/violet_ink</item>
+        <item name="colorSurface">@color/violet_surface</item>
+        <item name="colorOnSurface">@color/violet_ink</item>
+        <item name="colorControlNormal">@color/violet_ink2</item>
+        <item name="colorControlActivated">@color/accent_violet</item>
+        <item name="android:colorBackground">@color/violet_bg</item>
+        <item name="android:textColorPrimary">@color/violet_ink</item>
+        <item name="android:textColorSecondary">@color/violet_ink2</item>
+        <item name="android:textColorHint">#994E4A72</item>
+        <item name="android:statusBarColor">@color/violet_bg</item>
+        <item name="android:navigationBarColor">@color/violet_bg</item>
+        <item name="museKeyColor">@color/violet_key</item>
+        <item name="museHairline">@color/violet_hairline</item>
+    </style>
+</resources>

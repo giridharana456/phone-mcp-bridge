@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Palette ported from the MuseDive fork (ui/theme/Palette.kt) -->
+    <color name="paper_bg">#FFE4E4E1</color>
+    <color name="paper_surface">#FFEFEFEC</color>
+    <color name="paper_key">#FFF7F7F5</color>
+    <color name="paper_ink">#FF111111</color>
+    <color name="paper_ink2">#FF535351</color>
+    <color name="paper_hairline">#FFCBCBC6</color>
+    <color name="accent_orange">#FFFF5B14</color>
+    <color name="accent_orange_press">#FFE04E0B</color>
+
+    <color name="violet_bg">#FFE9E3FF</color>
+    <color name="violet_surface">#FFF2EEFF</color>
+    <color name="violet_key">#FFFFFFFF</color>
+    <color name="violet_ink">#FF191733</color>
+    <color name="violet_ink2">#FF4E4A72</color>
+    <color name="violet_hairline">#FFC6B9F2</color>
+    <color name="accent_violet">#FF5B4BE0</color>
+
+    <color name="ok_green">#FF21854D</color>
+    <color name="stop_red">#FFF03A2E</color>
+    <color name="warn_amber">#FFD68A00</color>
+    <color name="ripple">#22000000</color>
+</resources>

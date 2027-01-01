@@ -2,4 +2,7 @@
 <resources>
     <string name="app_name">Phone MCP Bridge</string>
     <string name="accessibility_description">Lets your own remote MCP server read screen layout and perform taps/swipes when you instruct it.</string>
+    <string name="theme_paper">Theme: Paper</string>
+    <string name="theme_violet">Theme: Violet</string>
+    <string name="status_disconnected">Disconnected</string>
 </resources>

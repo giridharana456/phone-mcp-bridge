@@ -1,6 +1,6 @@
 {
   "name": "phone-mcp-bridge-server",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Remote MCP server + WebSocket relay for Android phone control",
   "main": "server.js",
   "scripts": {

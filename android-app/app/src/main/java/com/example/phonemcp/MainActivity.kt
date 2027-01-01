@@ -44,8 +44,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // MuseDive palette switch (Paper / Violet), applied before the layout is inflated.
+        setTheme(if (prefs.getString("theme", "paper") == "violet") R.style.Theme_PhoneMcp_Violet else R.style.Theme_PhoneMcp)
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+
+        val themeButton = findViewById<TextView>(R.id.themeButton)
+        themeButton.text = getString(if (prefs.getString("theme", "paper") == "violet") R.string.theme_violet else R.string.theme_paper)
+        themeButton.setOnClickListener {
+            prefs.edit().putString("theme", if (prefs.getString("theme", "paper") == "violet") "paper" else "violet").apply()
+            recreate()
+        }
 
         val serverUrlInput = findViewById<EditText>(R.id.serverUrlInput)
         val tokenInput = findViewById<EditText>(R.id.tokenInput)
@@ -108,9 +117,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderStatus(status: String) {
         val statusText = findViewById<TextView>(R.id.statusText)
+        val chip = findViewById<TextView>(R.id.statusChip)
         val serviceOn = serviceEnabled()
-        val dots = if (PhoneControlService.instance?.busy == true) " (working...)" else ""
+        val busy = PhoneControlService.instance?.busy == true
+        val dots = if (busy) " (working...)" else ""
         val trusted = if (ActionGuard.isTrusted) "\nAllow all: on for this task" else ""
+        chip.text = "$status$dots · ${if (busy) "Working" else if (serviceOn) "Accessibility on" else "Accessibility off"}"
+        val chipColor = when {
+            status == "Connected" && serviceOn && !busy -> getColor(R.color.ok_green)
+            status == "Connected" || busy -> getColor(R.color.warn_amber)
+            else -> getColor(R.color.stop_red)
+        }
+        chip.setTextColor(chipColor)
         var text = "Status: $status$dots\nAccessibility Service: ${if (serviceOn) "ON" else "OFF"}$trusted"
         if (!serviceOn) {
             val canAuto = try {
